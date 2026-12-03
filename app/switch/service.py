@@ -1,7 +1,7 @@
 from dataclasses import asdict
 
 from app.core import JsonHandler, database, http_server, initialize
-from app.switch import connections, consult_audio, disconnect, events, handoff
+from app.switch import connections, consult_audio, disconnect, events, handoff, swaps
 
 
 class SwitchHandler(JsonHandler):
@@ -9,7 +9,8 @@ class SwitchHandler(JsonHandler):
 
 
 def initialize_switch(path):
-    initialize(path, events.SCHEMA, connections.SCHEMA, consult_audio.SCHEMA, handoff.SCHEMA, disconnect.SCHEMA)
+    initialize(path, events.SCHEMA, connections.SCHEMA, consult_audio.SCHEMA, handoff.SCHEMA,
+               disconnect.SCHEMA, swaps.SCHEMA)
 
 
 def describe_leg(leg):
@@ -31,7 +32,9 @@ class SwitchRoutes:
     def connection(self, call: str):
         with database(self.path) as db:
             line = connections.get_connection(db, call)
-            return asdict(line) if line is not None else None
+            if line is None:
+                return None
+            return {**asdict(line), 'host_since_seq': swaps.host_since_seq(db, call)}
 
     def occupied(self, phone: str):
         with database(self.path) as db:
@@ -59,13 +62,24 @@ class SwitchRoutes:
             return asdict(result) if result is not None else None
 
     def exit(self, action: str, shift: str, call: str, registered: str, role: str,
-             caller: str | None = None, tenure: int | None = None, consult: str | None = None):
+             caller: str | None = None, tenure: int | None = None, consult: str | None = None,
+             start_seq: int | None = None):
         with database(self.path, write=True) as db:
-            return asdict(disconnect.exit_participant(db, action, shift, call, registered, role, caller, tenure, consult))
+            return asdict(disconnect.exit_participant(db, action, shift, call, registered, role,
+                                                      caller, tenure, consult, start_seq))
 
     def exit_outcome(self, action: str):
         with database(self.path) as db:
             result = disconnect.get_exit_outcome(db, action)
+            return asdict(result) if result is not None else None
+
+    def swap(self, swap: str, shift: str, call_a: str, start_a: int, call_b: str, start_b: int):
+        with database(self.path, write=True) as db:
+            return asdict(swaps.perform_swap(db, swap, shift, call_a, start_a, call_b, start_b))
+
+    def swap_outcome(self, swap: str):
+        with database(self.path) as db:
+            result = swaps.get_swap_outcome(db, swap)
             return asdict(result) if result is not None else None
 
     def snapshot(self, shift: str):
@@ -78,5 +92,6 @@ def serve_switch(path, port=0):
     initialize_switch(path)
     api = SwitchRoutes(path)
     names = ('clock', 'answer_call', 'connection', 'occupied', 'open_private', 'private_decision',
-             'private_leg', 'handoff', 'handoff_outcome', 'exit', 'exit_outcome', 'snapshot')
+             'private_leg', 'handoff', 'handoff_outcome', 'swap', 'swap_outcome', 'exit',
+             'exit_outcome', 'snapshot')
     return http_server(port, SwitchHandler, {f'/{name}': getattr(api, name) for name in names})

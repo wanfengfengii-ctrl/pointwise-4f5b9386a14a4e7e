@@ -18,6 +18,14 @@ class Unavailable(Exception):
     pass
 
 
+class Reply:
+    """An explicit non-200 (but still successful) reply from a route."""
+
+    def __init__(self, status, payload):
+        self.status = status
+        self.payload = payload
+
+
 def dump(value):
     return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(',', ':'))
 
@@ -130,7 +138,10 @@ class JsonHandler(BaseHTTPRequestHandler):
         except Unavailable:
             self.send_body(503, {'error': 'switch_unavailable'})
         else:
-            self.send_body(200, result)
+            if isinstance(result, Reply):
+                self.send_body(result.status, result.payload)
+            else:
+                self.send_body(200, result)
 
 
 def http_server(port, handler, routes):

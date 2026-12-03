@@ -1,8 +1,8 @@
 from dataclasses import asdict
 from threading import RLock
 
-from app.core import Fault, JsonHandler, Unavailable, database, http_server, initialize, post
-from app.desk import acceptance, consult, receipts, recovery, transfer
+from app.core import Fault, JsonHandler, Reply, Unavailable, database, http_server, initialize, post
+from app.desk import acceptance, consult, receipts, recovery, swap as swaps, transfer
 from app.intake import calls, dispatch, queue, shift as shifts
 from app.review import closeout, reports
 from app.roster import duty, relief, seats
@@ -22,7 +22,8 @@ class SwitchClient:
 
 def initialize_hotline(path):
     initialize(path, shifts.SCHEMA, calls.SCHEMA, queue.SCHEMA, seats.SCHEMA, relief.SCHEMA,
-               dispatch.SCHEMA, consult.SCHEMA, transfer.SCHEMA, receipts.SCHEMA, reports.SCHEMA)
+               dispatch.SCHEMA, consult.SCHEMA, transfer.SCHEMA, receipts.SCHEMA, reports.SCHEMA,
+               swaps.SCHEMA)
 
 
 class HotlineRoutes:
@@ -38,6 +39,13 @@ class HotlineRoutes:
             except Unavailable:
                 # The durable head and any dispatched attempt are eligible for resumption.
                 return
+
+    def _refuse_pending_swap(self, call):
+        with database(self.path) as db:
+            pending = swaps.pending_for_call(db, call)
+        if pending is not None:
+            raise Fault('swap_pending', 409)
+        return None
 
     def clock(self, at: int | None = None):
         return self.switch('clock', at=at)
@@ -81,7 +89,6 @@ class HotlineRoutes:
                 self._dispatch(shift)
             with database(self.path) as db:
                 return asdict(calls.get_call(db, call))
-
     def waiting(self, shift: str):
         with database(self.path) as db:
             shifts.get_shift(db, shift)
@@ -94,8 +101,8 @@ class HotlineRoutes:
 
     def consult(self, call: str, consult: str, target: int):
         with self.admission:
+            self._refuse_pending_swap(call)
             return asdict(globals_consult(self.path, self.switch, call, consult, target))
-
     def consult_state(self, consult: str):
         with database(self.path) as db:
             record = read_consultation(db, consult)
@@ -112,6 +119,8 @@ class HotlineRoutes:
 
     def transfer(self, call: str, consult: str, request: str):
         # Do not cover the remote handoff with the admission lock. Withdrawal and exit can proceed.
+        with database(self.path) as db:
+            self._refuse_pending_swap(call)
         result = transfer.submit_transfer(self.path, self.switch, call, consult, request)
         if result.status == 'connected':
             with database(self.path) as db:
@@ -135,13 +144,29 @@ class HotlineRoutes:
             self._dispatch(shift)
         return [asdict(result) for result in results]
 
+    def swap(self, swap: str, call_a: str, start_a: int, call_b: str, start_b: int):
+        with self.admission:
+            result = swaps.register(self.path, self.switch, swap, call_a, start_a, call_b, start_b)
+        return Reply(202, result) if result['status'] == 'pending' else result
+
+    def swap_decision(self, swap: str, request: str, tenure: int, decision: str):
+        with self.admission:
+            result = swaps.decide(self.path, self.switch, swap, request, tenure, decision)
+        return Reply(202, result) if result['status'] == 'pending' else result
+
+    def swap_state(self, swap: str):
+        with self.admission:
+            result = swaps.swap_state(self.path, self.switch, swap)
+        return Reply(202, result) if result['status'] == 'pending' else result
+
     def exit(self, call: str, action: str, role: str, caller: str | None = None,
-             tenure: int | None = None, consult: str | None = None):
+             tenure: int | None = None, consult: str | None = None, start_seq: int | None = None):
         with self.admission:
             with database(self.path) as db:
                 record = calls.get_call(db, call)
             result = self.switch('exit', action=action, shift=record.shift, call=call,
-                                 registered=record.caller, role=role, caller=caller, tenure=tenure, consult=consult)
+                                 registered=record.caller, role=role, caller=caller, tenure=tenure,
+                                 consult=consult, start_seq=start_seq)
             with database(self.path, write=True) as db:
                 if result['answer_seq'] is not None:
                     dispatch.confirm_first_answer(db, call, result['answer_seq'])
@@ -163,11 +188,12 @@ class HotlineRoutes:
 
     def close_shift(self, shift: str, request: str):
         with self.admission:
-            return asdict(closeout.close_shift(self.path, self.switch, shift, request))
+            result = closeout.close_shift(self.path, self.switch, shift, request)
+        return result if isinstance(result, Reply) else reports.public(result)
 
     def report(self, report: str):
         with database(self.path) as db:
-            return asdict(reports.get_report(db, report))
+            return reports.public(reports.get_report(db, report))
 
 
 globals_consult = consult.start_consultation
@@ -180,5 +206,5 @@ def serve_hotline(path, switch_url, port=0):
     api = HotlineRoutes(path, SwitchClient(switch_url))
     names = ('clock', 'open', 'duty', 'duty_state', 'relief', 'incoming', 'waiting', 'call_state',
              'consult', 'consult_state', 'decision', 'transfer', 'receipt', 'reconcile', 'exit',
-             'events', 'close_shift', 'report')
+             'events', 'swap', 'swap_decision', 'swap_state', 'close_shift', 'report')
     return http_server(port, HotlineHandler, {f'/{name}': getattr(api, name) for name in names})

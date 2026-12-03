@@ -21,10 +21,16 @@ class ShiftReport:
     request: str
     totals: dict
     intervals: list
+    swaps: list | None = None
 
 
 def _read_report(row):
-    return ShiftReport(**json.loads(row['body'])) if row is not None else None
+    if row is None:
+        return None
+    body = json.loads(row['body'])
+    if body.get('swaps') is None:
+        body.pop('swaps', None)
+    return ShiftReport(**body)
 
 
 def find_shift_report(db, shift):
@@ -38,6 +44,15 @@ def get_report(db, report):
     return found
 
 
+def stored_body(report):
+    body = asdict(report)
+    return {key: value for key, value in body.items() if value is not None}
+
+
+def public(report):
+    return stored_body(report)
+
+
 def verify_report_request(db, shift, request):
     old = lookup(db, 'SELECT shift FROM report_requests WHERE request = ?', request)
     if old is not None and old['shift'] != shift:
@@ -49,13 +64,17 @@ def bind_report_request(db, shift, request):
     db.execute('INSERT INTO report_requests VALUES (?, ?) ON CONFLICT(request) DO NOTHING', (request, shift))
 
 
-def seal_report(db, shift, request, intervals):
+def seal_report(db, shift, request, intervals, swaps=None):
     verify_report_request(db, shift, request)
     report = find_shift_report(db, shift)
     if report is None:
         totals = asdict(summarize_durations(intervals))
         segments = [{**asdict(interval), 'seconds': interval_seconds(interval)} for interval in intervals]
         report = ShiftReport(f'report:{shift}', shift, request, totals, segments)
-        db.execute('INSERT INTO shift_reports VALUES (?, ?, ?)', (report.report, shift, dump(asdict(report))))
+        body = stored_body(report)
+        if swaps:
+            body['swaps'] = swaps
+        report = ShiftReport(**body)
+        db.execute('INSERT INTO shift_reports VALUES (?, ?, ?)', (report.report, shift, dump(body)))
     bind_report_request(db, shift, request)
     return report

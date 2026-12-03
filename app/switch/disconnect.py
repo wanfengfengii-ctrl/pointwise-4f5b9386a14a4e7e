@@ -46,7 +46,24 @@ def _caller_exit(db, line, shift, call, registered):
     return 'no_change', None, None
 
 
-def _host_exit(db, line, shift, call, tenure):
+def _main_host(db, call):
+    """Most recent interval opener for the call's formal line: (tenure, event seq)."""
+    row = lookup(db, "SELECT target, seq FROM events WHERE call = ? "
+                      "AND kind IN ('answer', 'handoff', 'swap') ORDER BY seq DESC LIMIT 1", call)
+    return (None, None) if row is None else (row['target'], row['seq'])
+
+
+def _exchanged(db, call):
+    return lookup(db, "SELECT seq FROM events WHERE call = ? AND kind = 'swap' LIMIT 1", call) is not None
+
+
+def _host_exit(db, line, shift, call, tenure, start_seq):
+    current, current_seq = _main_host(db, call)
+    if _exchanged(db, call):
+        if start_seq is None:
+            raise Fault('invalid_exit_arguments', 400)
+        if current is None or current != tenure or start_seq != current_seq:
+            raise Fault('stale_host_interval')
     participant = get_participant(db, call, tenure)
     if participant is None:
         raise Fault('wrong_participant')
@@ -70,13 +87,16 @@ def _consult_exit(db, shift, call, tenure, consult):
     return 'consult_ended', seq, consult
 
 
-def exit_participant(db, action, shift, call, registered, role, caller=None, tenure=None, consult=None):
+def exit_participant(db, action, shift, call, registered, role, caller=None, tenure=None, consult=None,
+                     start_seq=None):
     if role == 'caller':
-        if caller is None or tenure is not None or consult is not None:
+        if caller is None or tenure is not None or consult is not None or start_seq is not None:
             raise Fault('invalid_exit_arguments', 400)
     elif role not in ('host', 'consult') or caller is not None or tenure is None or (role == 'consult') != (consult is not None):
         raise Fault('invalid_exit_arguments', 400)
-    params = dump([shift, call, registered, role, caller, tenure, consult])
+    if role == 'host' and start_seq is not None and start_seq < 0:
+        raise Fault('invalid_exit_arguments', 400)
+    params = dump([shift, call, registered, role, caller, tenure, consult, start_seq])
     old = lookup(db, 'SELECT params FROM exits WHERE action = ?', action)
     if old is not None:
         if old['params'] != params:
@@ -90,7 +110,7 @@ def exit_participant(db, action, shift, call, registered, role, caller=None, ten
             raise Fault('wrong_participant')
         effect, seq, closed = _caller_exit(db, line, shift, call, registered)
     elif role == 'host':
-        effect, seq, closed = _host_exit(db, line, shift, call, tenure)
+        effect, seq, closed = _host_exit(db, line, shift, call, tenure, start_seq)
     else:
         effect, seq, closed = _consult_exit(db, shift, call, tenure, consult)
     outcome = ExitOutcome(action, call, effect, seq, line.answer_seq if line else None, closed)

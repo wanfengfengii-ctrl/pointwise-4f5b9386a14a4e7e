@@ -91,7 +91,8 @@ def answer_call(db, attempt, shift, call, caller, tenure, phone):
 def move_host(db, connection, tenure, phone, consult):
     db.execute("UPDATE participants SET state = 'released' WHERE call = ? AND tenure = ?",
                (connection.call, connection.tenure))
-    db.execute('INSERT INTO participants VALUES (?, ?, ?)', (connection.call, tenure, 'active'))
+    db.execute('INSERT INTO participants VALUES (?, ?, ?) ON CONFLICT(call, tenure) '
+               "DO UPDATE SET state = 'active'", (connection.call, tenure, 'active'))
     db.execute('UPDATE connections SET tenure = ?, phone = ?, consult = ? WHERE call = ?',
                (tenure, phone, consult, connection.call))
 

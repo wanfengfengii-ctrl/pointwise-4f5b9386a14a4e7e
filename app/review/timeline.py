@@ -36,15 +36,20 @@ def build_host_intervals(events):
                 raise Fault('inconsistent_timeline')
             answered.add(event.call)
             active[event.call] = event
-        elif event.kind in ('handoff', 'end'):
+        elif event.kind in ('handoff', 'swap', 'end'):
             start = active.pop(event.call, None)
             if start is None or start.shift != event.shift:
                 raise Fault('inconsistent_timeline')
             intervals.append(_interval(start, event))
-            if event.kind == 'handoff':
-                if event.target is None or event.target == event.source or event.consult is None or event.consult in used_consults:
+            if event.kind in ('handoff', 'swap'):
+                if event.target is None or event.target == event.source:
                     raise Fault('inconsistent_timeline')
-                used_consults.add(event.consult)
+                if event.kind == 'handoff':
+                    if event.consult is None or event.consult in used_consults:
+                        raise Fault('inconsistent_timeline')
+                    used_consults.add(event.consult)
+                elif event.consult != start.consult:
+                    raise Fault('inconsistent_timeline')
                 active[event.call] = event
             elif event.target is not None or event.consult != start.consult:
                 raise Fault('inconsistent_timeline')
